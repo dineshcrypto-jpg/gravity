@@ -2624,6 +2624,13 @@ export default function AdminProductsPage() {
           </div>
           <div className="flex items-center gap-3 flex-wrap">
             <Link
+              href="/admin/ai"
+              className="px-5 py-3 bg-gradient-to-r from-indigo-600 to-violet-600 text-white rounded-xl font-bold hover:from-indigo-700 hover:to-violet-700 transition-all shadow-sm text-sm flex items-center gap-2"
+            >
+              <Sparkles className="w-4 h-4" />
+              <span>Dude AI</span>
+            </Link>
+            <Link
               href="/admin/orders"
               className="px-5 py-3 bg-white border border-gray-200 rounded-xl font-bold text-gray-700 hover:bg-gray-50 transition-colors shadow-sm text-sm"
             >
