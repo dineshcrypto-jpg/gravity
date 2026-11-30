@@ -694,7 +694,20 @@ export default function AdminAiPage() {
         }),
       });
 
-      const json = await res.json();
+      let json: { success?: boolean; error?: string; data?: { transcript?: string; products?: unknown[] } };
+      try {
+        json = await res.json();
+      } catch {
+        const text = await res.text().catch(() => "");
+        throw new Error(
+          res.status === 413
+            ? "File or payload is too large for the server. Try a smaller photo or voice clip."
+            : res.status === 504 || res.status === 408
+            ? "Server timed out processing the request. Please try again."
+            : text || `Server error (${res.status} ${res.statusText || "Empty response"}). Please try again.`
+        );
+      }
+
       if (!res.ok || !json.success) throw new Error(json.error || "Failed to analyze with Dude AI.");
 
       const { transcript: t, products: rawProducts } = json.data;

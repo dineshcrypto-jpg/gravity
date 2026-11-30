@@ -105,6 +105,9 @@ function findBestMatchingProduct(
   return bestMatch;
 }
 
+export const maxDuration = 60;
+export const dynamic = "force-dynamic";
+
 export async function POST(req: NextRequest) {
   if (!isAdminRequestAuthorized(req)) {
     return NextResponse.json(
