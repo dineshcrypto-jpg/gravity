@@ -694,7 +694,8 @@ export default function AdminAiPage() {
         }),
       });
 
-      let json: { success?: boolean; error?: string; data?: { transcript?: string; products?: unknown[] } };
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let json: any;
       try {
         json = await res.json();
       } catch {
@@ -708,10 +709,11 @@ export default function AdminAiPage() {
         );
       }
 
-      if (!res.ok || !json.success) throw new Error(json.error || "Failed to analyze with Dude AI.");
+      if (!res.ok || !json.success || !json.data) throw new Error(json.error || "Failed to analyze with Dude AI.");
 
-      const { transcript: t, products: rawProducts } = json.data;
-      setTranscript(t || "");
+      const rawProducts = json.data.products;
+      const t = json.data.transcript || "";
+      setTranscript(t);
 
       if (!Array.isArray(rawProducts) || rawProducts.length === 0) {
         setAiError("Dude couldn't detect any products. Try a clearer photo or type the product name.");
