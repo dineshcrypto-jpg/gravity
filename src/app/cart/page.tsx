@@ -4,16 +4,19 @@ import React, { useState, useEffect } from "react";
 import SafeImage from "@/components/SafeImage";
 import Link from "next/link";
 import { useCart } from "@/context/CartContext";
-import { Trash2, ArrowRight, ShoppingBag, Loader2, LogIn, ShieldAlert } from "lucide-react";
+import { Trash2, ArrowRight, ShoppingBag, Loader2, LogIn, ShieldAlert, X, AlertCircle } from "lucide-react";
 import { getWhatsAppLink, saveOrderToSupabase } from "@/lib/checkout";
 import { useAuth } from "@/context/AuthContext";
 import LoginModal from "@/components/LoginModal";
+
+const MIN_ORDER_AMOUNT = 199;
 
 export default function CartPage() {
   const { items, updateQuantity, removeFromCart, clearCart, cartTotal } = useCart();
   const { user } = useAuth();
   const [isCheckingOut, setIsCheckingOut] = useState(false);
   const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
+  const [isMinOrderModalOpen, setIsMinOrderModalOpen] = useState(false);
   const [customerInfo, setCustomerInfo] = useState({
     name: "",
     phone: "",
@@ -32,9 +35,16 @@ export default function CartPage() {
   }, [user]);
 
   const finalTotal = cartTotal;
+  const isBelowMinimum = finalTotal < MIN_ORDER_AMOUNT;
+  const remainingForMinOrder = Math.max(0, MIN_ORDER_AMOUNT - finalTotal);
 
   const handleCheckout = async () => {
     if (items.length === 0) return;
+
+    if (finalTotal < MIN_ORDER_AMOUNT) {
+      setIsMinOrderModalOpen(true);
+      return;
+    }
 
     // Enforce mandatory login
     if (!user) {
@@ -262,7 +272,7 @@ export default function CartPage() {
                   </div>
                 </div>
 
-                <div className="flex justify-between items-end mb-8">
+                <div className="flex justify-between items-end mb-6">
                   <span className="text-lg font-bold text-gray-900">Total</span>
                   <div className="text-right">
                     <span className="text-3xl font-extrabold text-gray-900">
@@ -271,6 +281,17 @@ export default function CartPage() {
                     <p className="text-xs text-gray-400 mt-1">Inclusive of all taxes</p>
                   </div>
                 </div>
+
+                {isBelowMinimum && (
+                  <div className="mb-6 p-3.5 bg-amber-50 border border-amber-200 rounded-2xl flex items-start gap-2.5">
+                    <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                    <p className="text-xs font-semibold text-amber-900 leading-relaxed">
+                      Minimum order limit is <span className="font-extrabold">₹{MIN_ORDER_AMOUNT}</span>. Add{" "}
+                      <span className="font-extrabold text-amber-700">₹{remainingForMinOrder.toLocaleString("en-IN")}</span>{" "}
+                      more worth of products to checkout.
+                    </p>
+                  </div>
+                )}
 
                 <button 
                   onClick={handleCheckout}
@@ -316,6 +337,60 @@ export default function CartPage() {
         isOpen={isLoginModalOpen} 
         onClose={() => setIsLoginModalOpen(false)} 
       />
+
+      {isMinOrderModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-black/60 backdrop-blur-sm"
+            onClick={() => setIsMinOrderModalOpen(false)}
+          />
+          <div className="relative bg-white rounded-3xl shadow-2xl max-w-md w-full p-6 sm:p-8 animate-in zoom-in-95 duration-200 border border-gray-100">
+            <button
+              type="button"
+              onClick={() => setIsMinOrderModalOpen(false)}
+              className="absolute top-4 right-4 p-2 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-xl transition-colors cursor-pointer"
+              aria-label="Close popup"
+            >
+              <X className="w-5 h-5" />
+            </button>
+
+            <div className="w-14 h-14 bg-amber-100 text-amber-600 rounded-2xl flex items-center justify-center mb-4">
+              <AlertCircle className="w-8 h-8" />
+            </div>
+
+            <h3 className="text-xl font-extrabold text-gray-900 mb-2">
+              Minimum Order Limit is ₹{MIN_ORDER_AMOUNT}
+            </h3>
+            <p className="text-sm text-gray-600 leading-relaxed mb-6">
+              Your current cart total is{" "}
+              <span className="font-bold text-gray-900">₹{finalTotal.toLocaleString("en-IN")}</span>.
+              The checkout limit is{" "}
+              <span className="font-bold text-gray-900">₹{MIN_ORDER_AMOUNT}</span>, so please add{" "}
+              <span className="font-extrabold text-[#008080]">
+                ₹{remainingForMinOrder.toLocaleString("en-IN")}
+              </span>{" "}
+              more worth of products to checkout your products.
+            </p>
+
+            <div className="flex flex-col sm:flex-row gap-3">
+              <Link
+                href="/"
+                onClick={() => setIsMinOrderModalOpen(false)}
+                className="flex-1 py-3 px-4 bg-[#008080] hover:bg-[#006666] text-white rounded-xl font-bold text-sm text-center transition-colors"
+              >
+                Add More Products
+              </Link>
+              <button
+                type="button"
+                onClick={() => setIsMinOrderModalOpen(false)}
+                className="py-3 px-5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl font-bold text-sm transition-colors cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 }

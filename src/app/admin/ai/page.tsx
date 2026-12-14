@@ -76,6 +76,20 @@ interface AiProductEntry {
   _collapsed: boolean;
 }
 
+interface BulkPhotoItem {
+  id: string;
+  file: File;
+  previewDataUrl: string;
+  status: "pending" | "analyzing" | "uploading" | "ready" | "saving" | "saved" | "error";
+  detectedName: string;
+  suggestedFilename: string;
+  matchedProductId: string;
+  matchedVarietyId: string;
+  confidence: "high" | "medium" | "low";
+  uploadedUrl: string;
+  errorMsg?: string;
+}
+
 const STORAGE_BUCKET = "KSN super store";
 
 // ─── Image helpers ─────────────────────────────────────────────────────────
@@ -168,8 +182,15 @@ export default function AdminAiPage() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
 
-  // ─── Media Mode: "photo" | "video" | "upload" | "record-video" ──
-  const [mediaMode, setMediaMode] = useState<"photo" | "video" | "upload" | "record-video">("upload");
+  // ─── Media Mode: "photo" | "video" | "upload" | "record-video" | "bulk-photos" ──
+  const [mediaMode, setMediaMode] = useState<"photo" | "video" | "upload" | "record-video" | "bulk-photos">("upload");
+
+  // Bulk Photo Automation
+  const bulkFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [bulkItems, setBulkItems] = useState<BulkPhotoItem[]>([]);
+  const [isBulkProcessing, setIsBulkProcessing] = useState(false);
+  const [isBulkSaving, setIsBulkSaving] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState({ done: 0, total: 0 });
 
   // Camera (photo mode)
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -336,6 +357,178 @@ export default function AdminAiPage() {
       setCapturedImage(dataUrl);
     } catch { setCameraError("Failed to read selected image."); }
     finally { e.target.value = ""; }
+  };
+
+  // ─── Bulk Photo Automation Handlers ───────────────────────────────
+  const handleBulkFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
+
+    const newItems: BulkPhotoItem[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      try {
+        const previewDataUrl = await compressImageToDataUrl(file);
+        const baseName = file.name.replace(/\.[^.]+$/, "");
+        newItems.push({
+          id: `bulk-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 7)}`,
+          file,
+          previewDataUrl,
+          status: "pending",
+          detectedName: baseName,
+          suggestedFilename: baseName,
+          matchedProductId: "",
+          matchedVarietyId: "",
+          confidence: "medium",
+          uploadedUrl: "",
+        });
+      } catch {
+        // skip unreadable image
+      }
+    }
+
+    if (newItems.length > 0) {
+      setBulkItems((prev) => [...prev, ...newItems]);
+      showToast({ type: "success", title: `Added ${newItems.length} photo(s) to queue!` });
+    }
+    e.target.value = "";
+  };
+
+  const updateBulkItem = (id: string, patch: Partial<BulkPhotoItem>) => {
+    setBulkItems((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
+  };
+
+  const handleProcessBulkPhotos = async () => {
+    const pendingItems = bulkItems.filter((item) => item.status === "pending" || item.status === "error");
+    if (pendingItems.length === 0) return;
+
+    setIsBulkProcessing(true);
+    setBulkProgress({ done: 0, total: pendingItems.length });
+
+    const existingSummary = products.map((p) => ({
+      id: p.id,
+      name: p.name,
+      weight: p.weight,
+      varieties: p.varieties?.map((v) => ({
+        id: v.id,
+        name: v.name,
+        label: v.label,
+        weight: v.weight,
+        price: v.price,
+      })),
+    }));
+
+    let doneCount = 0;
+    const batchSize = 3;
+
+    for (let i = 0; i < pendingItems.length; i += batchSize) {
+      const batch = pendingItems.slice(i, i + batchSize);
+      await Promise.all(
+        batch.map(async (item) => {
+          try {
+            updateBulkItem(item.id, { status: "analyzing", errorMsg: undefined });
+            const res = await fetch("/api/admin/ai/bulk-photo", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                imageBase64: item.previewDataUrl,
+                originalFilename: item.file.name,
+                existingProducts: existingSummary,
+              }),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || "AI match failed");
+
+            updateBulkItem(item.id, {
+              status: "ready",
+              detectedName: data.detected_name || item.detectedName,
+              matchedProductId: data.matched_product_id || "",
+              matchedVarietyId: data.matched_variety_id || "",
+              confidence: data.confidence || "medium",
+            });
+          } catch (err: unknown) {
+            const msg = err instanceof Error ? err.message : "Failed";
+            updateBulkItem(item.id, { status: "error", errorMsg: msg });
+          } finally {
+            doneCount += 1;
+            setBulkProgress({ done: doneCount, total: pendingItems.length });
+          }
+        })
+      );
+    }
+
+    setIsBulkProcessing(false);
+    showToast({ type: "success", title: "AI matching complete! Edit image names if needed, then click Save." });
+  };
+
+  const saveSingleBulkPhoto = async (item: BulkPhotoItem): Promise<boolean> => {
+    if (!item.matchedProductId) return false;
+    updateBulkItem(item.id, { status: "uploading", errorMsg: undefined });
+    try {
+      let finalUrl = item.uploadedUrl;
+      if (!finalUrl) {
+        const rawName = (item.suggestedFilename || item.detectedName || "product").trim();
+        const cleanSlug = rawName
+          .toLowerCase()
+          .replace(/[^a-z0-9._-]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 80) || `product-${Date.now()}`;
+        const filePath = `ai-uploads/${cleanSlug}.jpg`;
+        const blob = dataUrlToBlob(item.previewDataUrl);
+        const { error: uploadErr } = await supabase.storage
+          .from(STORAGE_BUCKET)
+          .upload(filePath, blob, { contentType: "image/jpeg", upsert: true });
+
+        if (uploadErr) throw new Error(uploadErr.message || "Bucket upload failed");
+
+        const { data: pubData } = supabase.storage
+          .from(STORAGE_BUCKET)
+          .getPublicUrl(filePath);
+        finalUrl = pubData.publicUrl;
+      }
+
+      updateBulkItem(item.id, { status: "saving", uploadedUrl: finalUrl });
+
+      if (item.matchedVarietyId) {
+        const { error: vErr } = await supabase
+          .from("varieties")
+          .update({ image_url: finalUrl })
+          .eq("id", item.matchedVarietyId);
+        if (vErr) throw new Error(vErr.message);
+      } else {
+        const { error: pErr } = await supabase
+          .from("products")
+          .update({ image_url: finalUrl })
+          .eq("id", item.matchedProductId);
+        if (pErr) throw new Error(pErr.message);
+      }
+      updateBulkItem(item.id, { status: "saved", uploadedUrl: finalUrl });
+      return true;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Failed to save";
+      updateBulkItem(item.id, { status: "error", errorMsg: msg });
+      return false;
+    }
+  };
+
+  const handleSaveAllBulkPhotos = async () => {
+    const readyItems = bulkItems.filter(
+      (item) => (item.status === "ready" || item.status === "pending") && item.matchedProductId
+    );
+    if (readyItems.length === 0) {
+      showToast({ type: "error", title: "No matched ready photos to save." });
+      return;
+    }
+
+    setIsBulkSaving(true);
+    let savedCount = 0;
+    for (const item of readyItems) {
+      const ok = await saveSingleBulkPhoto(item);
+      if (ok) savedCount += 1;
+    }
+    await fetchStoreData();
+    setIsBulkSaving(false);
+    showToast({ type: "success", title: `Saved ${savedCount} product photo(s) to store!` });
   };
 
   // ─── Video File Upload ──────────────────────────────────────────
@@ -973,8 +1166,8 @@ export default function AdminAiPage() {
                 <span>1. Product Photo / Video</span>
               </h2>
 
-              {/* 4 media mode buttons */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-4">
+              {/* 5 media mode buttons */}
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 mb-4">
                 <button
                   type="button"
                   onClick={() => { setMediaMode("upload"); stopCamera(); stopRecordVideoCamera(); }}
@@ -985,6 +1178,18 @@ export default function AdminAiPage() {
                   <Upload className="w-5 h-5" />
                   <span>Upload Photo</span>
                   <span className="text-[9px] font-normal text-gray-400">JPG / PNG / AVIF</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => { setMediaMode("bulk-photos"); stopCamera(); stopRecordVideoCamera(); }}
+                  className={`flex flex-col items-center gap-1.5 py-3 px-2 rounded-xl border-2 font-bold text-xs transition-all ${
+                    mediaMode === "bulk-photos" ? "border-emerald-500 bg-emerald-50 text-emerald-700" : "border-gray-200 text-gray-600 hover:border-gray-300"
+                  }`}
+                >
+                  <Layers className="w-5 h-5 text-emerald-600" />
+                  <span>Bulk Photos</span>
+                  <span className="text-[9px] font-normal text-gray-400">100+ Auto Match</span>
                 </button>
 
                 <button
@@ -1023,6 +1228,62 @@ export default function AdminAiPage() {
                   <span className="text-[9px] font-normal text-gray-400">MP4 / MOV / WebM</span>
                 </button>
               </div>
+
+              {/* ── Bulk Auto-Photo Match mode ── */}
+              {mediaMode === "bulk-photos" && (
+                <div className="space-y-3">
+                  <button
+                    type="button"
+                    onClick={() => bulkFileInputRef.current?.click()}
+                    className="w-full py-8 px-4 rounded-2xl border-2 border-dashed border-emerald-300 hover:border-emerald-500 flex flex-col items-center justify-center gap-2 text-emerald-700 bg-emerald-50/50 hover:bg-emerald-50 transition-colors cursor-pointer"
+                  >
+                    <Layers className="w-8 h-8 text-emerald-600" />
+                    <span className="text-sm font-extrabold">Select 10, 50, or 100+ Product Photos</span>
+                    <span className="text-xs text-emerald-600">
+                      Dude auto-names, uploads to Supabase bucket &amp; matches each product!
+                    </span>
+                  </button>
+
+                  {bulkItems.length > 0 && (
+                    <div className="flex items-center justify-between gap-2 bg-gray-50 p-3 rounded-xl border border-gray-200">
+                      <span className="text-xs font-bold text-gray-700">
+                        {bulkItems.length} photo(s) queued •{" "}
+                        {bulkItems.filter((i) => i.status === "ready").length} ready •{" "}
+                        {bulkItems.filter((i) => i.status === "saved").length} saved
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setBulkItems([])}
+                        disabled={isBulkProcessing || isBulkSaving}
+                        className="text-xs font-bold text-red-500 hover:text-red-700 disabled:opacity-40"
+                      >
+                        Clear Queue
+                      </button>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleProcessBulkPhotos}
+                    disabled={isBulkProcessing || bulkItems.filter((i) => i.status === "pending" || i.status === "error").length === 0}
+                    className="w-full py-3.5 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-2xl font-extrabold text-sm flex items-center justify-center gap-2 shadow-sm transition-all cursor-pointer"
+                  >
+                    {isBulkProcessing ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>
+                          Processing {bulkProgress.done} / {bulkProgress.total} photos...
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-4 h-4" />
+                        <span>Scan &amp; Match Products (AI)</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
 
               {/* ── Upload Photo mode ── */}
               {mediaMode === "upload" && (
@@ -1364,7 +1625,187 @@ export default function AdminAiPage() {
           <div className="lg:col-span-7">
             <section className="bg-white rounded-3xl border border-gray-100 shadow-sm p-6">
 
-              {productEntries.length === 0 ? (
+              {mediaMode === "bulk-photos" ? (
+                <div className="space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-gray-100">
+                    <div>
+                      <h2 className="font-extrabold text-gray-900 text-lg flex items-center gap-2">
+                        <Layers className="w-5 h-5 text-emerald-600" />
+                        Bulk Photo Match &amp; Auto-Upload ({bulkItems.length})
+                      </h2>
+                      <p className="text-xs text-gray-500">
+                        Review AI-matched products &amp; varieties, then save all photos to your store in one click.
+                      </p>
+                    </div>
+                    {bulkItems.some((i) => (i.status === "ready" || i.status === "pending") && i.matchedProductId) && (
+                      <button
+                        type="button"
+                        onClick={handleSaveAllBulkPhotos}
+                        disabled={isBulkSaving || isBulkProcessing}
+                        className="px-4 py-2.5 bg-[#008080] hover:bg-[#006666] disabled:opacity-50 text-white rounded-xl font-extrabold text-xs flex items-center gap-1.5 shadow-sm shrink-0 cursor-pointer"
+                      >
+                        {isBulkSaving ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <CheckCircle2 className="w-4 h-4" />
+                        )}
+                        <span>Upload to Bucket &amp; Save All</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {bulkItems.length === 0 ? (
+                    <div className="py-14 text-center max-w-md mx-auto">
+                      <div className="w-14 h-14 bg-emerald-50 rounded-2xl flex items-center justify-center mx-auto mb-3">
+                        <ImageIcon className="w-7 h-7 text-emerald-600" />
+                      </div>
+                      <h3 className="text-lg font-bold text-gray-900 mb-1">No Photos Queued Yet</h3>
+                      <p className="text-xs text-gray-500 leading-relaxed">
+                        Select 10, 50, or 100+ photos on the left. Dude will automatically name each photo, upload it to your Supabase bucket, and match it to the right product or variety!
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-3 max-h-[680px] overflow-y-auto pr-1">
+                      {bulkItems.map((item) => {
+                        const selectedProd = products.find((p) => p.id === item.matchedProductId);
+                        const hasVarieties = !!(selectedProd?.varieties && selectedProd.varieties.length > 0);
+                        return (
+                          <div
+                            key={item.id}
+                            className={`p-3.5 rounded-2xl border flex flex-col sm:flex-row gap-3 items-start sm:items-center ${
+                              item.status === "saved"
+                                ? "bg-emerald-50/70 border-emerald-200"
+                                : item.status === "error"
+                                ? "bg-red-50/70 border-red-200"
+                                : "bg-gray-50 border-gray-200"
+                            }`}
+                          >
+                            {/* Preview */}
+                            <div className="relative w-16 h-16 rounded-xl overflow-hidden bg-white border border-gray-200 shrink-0">
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img src={item.previewDataUrl} alt={item.detectedName} className="w-full h-full object-contain p-1" />
+                            </div>
+
+                            {/* Details & Match Selectors */}
+                            <div className="flex-1 min-w-0 w-full space-y-1.5">
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="text-xs font-extrabold text-gray-900 truncate">
+                                  {item.detectedName}
+                                </span>
+                                <div className="flex items-center gap-1.5">
+                                  {item.status === "analyzing" && (
+                                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 flex items-center gap-1">
+                                      <Loader2 className="w-3 h-3 animate-spin" /> Scanning...
+                                    </span>
+                                  )}
+                                  {item.status === "uploading" && (
+                                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-700 flex items-center gap-1">
+                                      <Loader2 className="w-3 h-3 animate-spin" /> Uploading...
+                                    </span>
+                                  )}
+                                  {item.status === "ready" && (
+                                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-teal-100 text-teal-800">
+                                      Bucket Uploaded ✓
+                                    </span>
+                                  )}
+                                  {item.status === "saved" && (
+                                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-600 text-white">
+                                      Saved ✓
+                                    </span>
+                                  )}
+                                  {item.status === "error" && (
+                                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-red-100 text-red-700">
+                                      {item.errorMsg || "Error"}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-2">
+                                <span className="text-[10px] font-bold text-gray-500 uppercase shrink-0">
+                                  Image Name:
+                                </span>
+                                <input
+                                  type="text"
+                                  value={item.suggestedFilename}
+                                  disabled={item.status === "saved" || item.status === "uploading"}
+                                  onChange={(e) =>
+                                    updateBulkItem(item.id, {
+                                      suggestedFilename: e.target.value,
+                                      uploadedUrl: "",
+                                    })
+                                  }
+                                  placeholder="Type image name for bucket..."
+                                  className="flex-1 px-2.5 py-1 bg-white border border-gray-300 rounded-lg text-xs font-mono text-gray-800 outline-none focus:border-[#008080] disabled:bg-gray-100"
+                                />
+                                <span className="text-[10px] text-gray-400 font-mono shrink-0">.jpg</span>
+                              </div>
+
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                <select
+                                  value={item.matchedProductId}
+                                  onChange={(e) =>
+                                    updateBulkItem(item.id, {
+                                      matchedProductId: e.target.value,
+                                      matchedVarietyId: "",
+                                    })
+                                  }
+                                  className="px-2.5 py-1.5 bg-white border border-gray-300 rounded-lg text-xs font-semibold text-gray-800 outline-none focus:border-[#008080]"
+                                >
+                                  <option value="">-- Select Product --</option>
+                                  {products.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name}
+                                    </option>
+                                  ))}
+                                </select>
+
+                                {hasVarieties && (
+                                  <select
+                                    value={item.matchedVarietyId}
+                                    onChange={(e) =>
+                                      updateBulkItem(item.id, { matchedVarietyId: e.target.value })
+                                    }
+                                    className="px-2.5 py-1.5 bg-white border border-gray-300 rounded-lg text-xs font-semibold text-gray-800 outline-none focus:border-[#008080]"
+                                  >
+                                    <option value="">Main Product Photo</option>
+                                    {selectedProd!.varieties!.map((v) => (
+                                      <option key={v.id} value={v.id}>
+                                        {[v.name, v.weight].filter(Boolean).join(" • ") || v.label} (₹{v.price})
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* Actions */}
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {(item.status === "ready" || item.status === "pending") && item.matchedProductId && (
+                                <button
+                                  type="button"
+                                  onClick={() => saveSingleBulkPhoto(item)}
+                                  className="px-2.5 py-1.5 bg-[#008080] hover:bg-[#006666] text-white rounded-lg text-xs font-bold cursor-pointer"
+                                >
+                                  Upload &amp; Save
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setBulkItems((prev) => prev.filter((i) => i.id !== item.id))}
+                                className="p-1.5 text-gray-400 hover:text-red-500 rounded-lg cursor-pointer"
+                                title="Remove from list"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ) : productEntries.length === 0 ? (
                 <div className="py-16 text-center max-w-md mx-auto">
                   <div className="w-16 h-16 bg-indigo-50 rounded-2xl flex items-center justify-center mx-auto mb-4">
                     <Sparkles className="w-8 h-8 text-indigo-600" />
@@ -1419,6 +1860,7 @@ export default function AdminAiPage() {
 
       {/* Hidden file inputs */}
       <input ref={fileInputRef} type="file" accept="image/*,.avif,.webp" onChange={handleFileUpload} className="hidden" />
+      <input ref={bulkFileInputRef} type="file" multiple accept="image/*,.avif,.webp" onChange={handleBulkFilesSelected} className="hidden" />
       <input ref={videoFileInputRef} type="file" accept="video/mp4,video/quicktime,video/webm,video/*" onChange={handleVideoFileUpload} className="hidden" />
       <input ref={productImgInputRef} type="file" accept="image/*,.avif,.webp" onChange={handleProductImgFile} className="hidden" />
       <input ref={varietyImgInputRef} type="file" accept="image/*,.avif,.webp" onChange={handleVarietyImgFile} className="hidden" />

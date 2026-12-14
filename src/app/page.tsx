@@ -1,5 +1,4 @@
 import Link from "next/link";
-import Hero from "@/components/Hero";
 import OffersSection from "@/components/OffersSection";
 import ProductGridWithFilters from "@/components/ProductGridWithFilters";
 import { supabase } from "@/lib/supabase";
@@ -96,13 +95,8 @@ export default async function Home() {
         
         {/* Main feed */}
         <div className="w-full flex flex-col gap-10">
-          
-          {/* Top Banner (Full width without the fake deal card) */}
-          <div className="w-full">
-            <Hero className="w-full relative" />
-          </div>
 
-          {/* Customer Special Offers & Freebies */}
+          {/* Customer Combo Offers */}
           <OffersSection />
           
           {/* Products Section with Real-Time Stock & Category Filters */}

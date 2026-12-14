@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import { Product, Category, Variety, Offer } from "@/types/database";
 import SafeImage from "@/components/SafeImage";
-import { fetchOffers, saveOfferToDb, deleteOfferFromDb } from "@/lib/offers";
+import { fetchOffers, saveOfferToDb, deleteOfferFromDb, ComboItem, parseComboOffer, encodeComboDescription } from "@/lib/offers";
 import { parseProductOffers } from "@/lib/deduplicate";
 import { getExpandedSearchTerms } from "@/lib/search";
 import Link from "next/link";
@@ -105,6 +105,7 @@ function ProductFormModal({
   const [isInStock, setIsInStock] = useState(parsed?.is_in_stock ?? true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [confirmDeleteOffer, setConfirmDeleteOffer] = useState<Offer | null>(null);
 
   // Beginner-friendly optional extras toggles
   const [showDescription, setShowDescription] = useState(!!parsed?.description?.trim());
@@ -123,6 +124,7 @@ function ProductFormModal({
   // Split product state
   const [showSplitModal, setShowSplitModal] = useState(false);
   const [splitInitialVarietyId, setSplitInitialVarietyId] = useState<string | undefined>(undefined);
+  const [confirmDeleteVarietyIndex, setConfirmDeleteVarietyIndex] = useState<number | null>(null);
 
   const addVariety = () => {
     setVarieties([
@@ -141,9 +143,9 @@ function ProductFormModal({
   };
 
   const updateVariety = (index: number, field: keyof Variety, value: any) => {
-    const updated = [...varieties];
-    (updated[index] as any)[field] = value;
-    setVarieties(updated);
+    setVarieties((prev) =>
+      prev.map((item, i) => (i === index ? { ...item, [field]: value } : item))
+    );
   };
 
   const removeVariety = (index: number) => {
@@ -174,31 +176,33 @@ function ProductFormModal({
       const cleanDesc = description.trim();
       const varietyOffers: Record<string, string> = {};
       for (const v of varieties) {
-        if (v.offer && v.offer.trim()) {
+        if (v.offer && v.offer.trim() && !v.id.startsWith("new-")) {
           varietyOffers[v.id] = v.offer.trim();
-          if (v.label) varietyOffers[v.label.trim()] = v.offer.trim();
-          if (v.name) varietyOffers[v.name.trim()] = v.offer.trim();
         }
       }
-
-      const offerMeta = {
-        product: offer.trim() || null,
-        varieties: varietyOffers,
-      };
 
       const imageMeta = {
         product_secondary: secondaryImageUrl.trim() || null,
       };
 
-      let finalDescription: string | null = cleanDesc || null;
-      if (offerMeta.product || Object.keys(varietyOffers).length > 0) {
-        const metaComment = `<!--KSN_OFFERS:${JSON.stringify(offerMeta)}-->`;
-        finalDescription = cleanDesc ? `${cleanDesc}\n${metaComment}` : metaComment;
-      }
-      if (imageMeta.product_secondary) {
-        const imgComment = `<!--KSN_IMAGES:${JSON.stringify(imageMeta)}-->`;
-        finalDescription = finalDescription ? `${finalDescription}\n${imgComment}` : imgComment;
-      }
+      const buildFinalDescription = (offersMap: Record<string, string>) => {
+        const offerMeta = {
+          product: offer.trim() || null,
+          varieties: offersMap,
+        };
+        let desc: string | null = cleanDesc || null;
+        if (offerMeta.product || Object.keys(offersMap).length > 0) {
+          const metaComment = `<!--KSN_OFFERS:${JSON.stringify(offerMeta)}-->`;
+          desc = cleanDesc ? `${cleanDesc}\n${metaComment}` : metaComment;
+        }
+        if (imageMeta.product_secondary) {
+          const imgComment = `<!--KSN_IMAGES:${JSON.stringify(imageMeta)}-->`;
+          desc = desc ? `${desc}\n${imgComment}` : imgComment;
+        }
+        return desc;
+      };
+
+      const finalDescription = buildFinalDescription(varietyOffers);
 
       if (isEditing && product) {
         // Update product
@@ -246,6 +250,8 @@ function ProductFormModal({
           await supabase.from("varieties").delete().in("id", toDelete);
         }
 
+        let hasNewVarietyOffers = false;
+
         // Upsert existing + insert new
         for (const v of varieties) {
           const varietyPayload: any = {
@@ -260,18 +266,22 @@ function ProductFormModal({
           };
 
           if (v.id.startsWith("new-")) {
-            let { error: insErr } = await supabase.from("varieties").insert(varietyPayload);
-            if (insErr && (insErr.message?.includes("offer") || insErr.details?.includes("offer"))) {
+            let insRes = await supabase.from("varieties").insert(varietyPayload).select("id").single();
+            if (insRes.error && (insRes.error.message?.includes("offer") || insRes.error.details?.includes("offer"))) {
               delete varietyPayload.offer;
-              insErr = (await supabase.from("varieties").insert(varietyPayload)).error;
+              insRes = await supabase.from("varieties").insert(varietyPayload).select("id").single();
             }
-            if (insErr && (insErr.message?.includes("is_in_stock") || insErr.details?.includes("is_in_stock"))) {
+            if (insRes.error && (insRes.error.message?.includes("is_in_stock") || insRes.error.details?.includes("is_in_stock"))) {
               delete varietyPayload.is_in_stock;
-              insErr = (await supabase.from("varieties").insert(varietyPayload)).error;
+              insRes = await supabase.from("varieties").insert(varietyPayload).select("id").single();
             }
-            if (insErr && (insErr.message?.includes("weight") || insErr.details?.includes("weight"))) {
+            if (insRes.error && (insRes.error.message?.includes("weight") || insRes.error.details?.includes("weight"))) {
               delete varietyPayload.weight;
-              await supabase.from("varieties").insert(varietyPayload);
+              insRes = await supabase.from("varieties").insert(varietyPayload).select("id").single();
+            }
+            if (insRes.data?.id && v.offer?.trim()) {
+              varietyOffers[insRes.data.id] = v.offer.trim();
+              hasNewVarietyOffers = true;
             }
           } else {
             delete varietyPayload.product_id;
@@ -295,6 +305,13 @@ function ProductFormModal({
                 .eq("id", v.id);
             }
           }
+        }
+
+        if (hasNewVarietyOffers) {
+          await supabase
+            .from("products")
+            .update({ description: buildFinalDescription(varietyOffers) })
+            .eq("id", product.id);
         }
       } else {
         // Insert new product
@@ -346,18 +363,34 @@ function ProductFormModal({
             is_in_stock: v.is_in_stock !== false,
             offer: v.offer?.trim() || null,
           }));
-          let { error: insErr } = await supabase.from("varieties").insert(varietyData);
-          if (insErr && (insErr.message?.includes("offer") || insErr.details?.includes("offer"))) {
+          let insRes = await supabase.from("varieties").insert(varietyData).select("id");
+          if (insRes.error && (insRes.error.message?.includes("offer") || insRes.error.details?.includes("offer"))) {
             const fallbackData = varietyData.map(({ offer: _off, ...rest }) => rest);
-            insErr = (await supabase.from("varieties").insert(fallbackData)).error;
+            insRes = await supabase.from("varieties").insert(fallbackData).select("id");
           }
-          if (insErr && (insErr.message?.includes("is_in_stock") || insErr.details?.includes("is_in_stock"))) {
+          if (insRes.error && (insRes.error.message?.includes("is_in_stock") || insRes.error.details?.includes("is_in_stock"))) {
             const fallbackData = varietyData.map(({ is_in_stock: _st, offer: _off, ...rest }) => rest);
-            insErr = (await supabase.from("varieties").insert(fallbackData)).error;
+            insRes = await supabase.from("varieties").insert(fallbackData).select("id");
           }
-          if (insErr && (insErr.message?.includes("weight") || insErr.details?.includes("weight"))) {
+          if (insRes.error && (insRes.error.message?.includes("weight") || insRes.error.details?.includes("weight"))) {
             const fallbackData = varietyData.map(({ weight: _wt, is_in_stock: _st, offer: _off, ...rest }) => rest);
-            await supabase.from("varieties").insert(fallbackData);
+            insRes = await supabase.from("varieties").insert(fallbackData).select("id");
+          }
+          if (insRes.data && insRes.data.length > 0) {
+            let hasNewOffers = false;
+            insRes.data.forEach((row: { id: string }, idx: number) => {
+              const vOffer = varieties[idx]?.offer?.trim();
+              if (row.id && vOffer) {
+                varietyOffers[row.id] = vOffer;
+                hasNewOffers = true;
+              }
+            });
+            if (hasNewOffers) {
+              await supabase
+                .from("products")
+                .update({ description: buildFinalDescription(varietyOffers) })
+                .eq("id", newProduct.id);
+            }
           }
         }
       }
@@ -665,7 +698,7 @@ function ProductFormModal({
 
                           <button
                             type="button"
-                            onClick={() => removeVariety(idx)}
+                            onClick={() => setConfirmDeleteVarietyIndex(idx)}
                             className="p-1.5 text-gray-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
                             title="Remove this variety"
                           >
@@ -896,6 +929,62 @@ function ProductFormModal({
             }}
           />
         )}
+
+        {/* ─── Confirm Variety Delete Modal ───────────────────────── */}
+        {confirmDeleteVarietyIndex !== null && varieties[confirmDeleteVarietyIndex] && (
+          <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+            <div
+              className="fixed inset-0 bg-black/60 backdrop-blur-sm"
+              onClick={() => setConfirmDeleteVarietyIndex(null)}
+            />
+            <div className="relative bg-white rounded-3xl shadow-2xl max-w-sm w-full p-6 animate-in zoom-in-95 duration-200 border border-gray-100">
+              <div className="flex items-center gap-3 mb-4">
+                <div className="p-2.5 bg-red-100 rounded-2xl">
+                  <AlertTriangle className="w-5 h-5 text-red-600" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-gray-900">Remove Variety?</h3>
+                  <p className="text-xs text-gray-500">Please confirm before deleting.</p>
+                </div>
+              </div>
+
+              <p className="text-sm text-gray-700 mb-5">
+                Are you sure you want to remove{" "}
+                <strong className="text-gray-900">
+                  {varieties[confirmDeleteVarietyIndex].name ||
+                    varieties[confirmDeleteVarietyIndex].label ||
+                    "this variety"}
+                </strong>
+                {varieties[confirmDeleteVarietyIndex].weight
+                  ? ` (${varieties[confirmDeleteVarietyIndex].weight})`
+                  : ""}
+                {` — ₹${Number(varieties[confirmDeleteVarietyIndex].price || 0).toLocaleString("en-IN")}`}
+                ?
+              </p>
+
+              <div className="flex gap-3">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteVarietyIndex(null)}
+                  className="flex-1 py-2.5 bg-gray-100 text-gray-700 rounded-xl text-sm font-bold hover:bg-gray-200 transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    removeVariety(confirmDeleteVarietyIndex);
+                    setConfirmDeleteVarietyIndex(null);
+                  }}
+                  className="flex-1 py-2.5 bg-red-600 text-white rounded-xl text-sm font-bold hover:bg-red-700 transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  Yes, Remove
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -944,6 +1033,7 @@ function SplitProductModal({
   const [removeFromOriginal, setRemoveFromOriginal] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [confirmDeleteOffer, setConfirmDeleteOffer] = useState<Offer | null>(null);
 
   const handleToggleSelect = (variety: Variety) => {
     const isSelected = selectedIds.includes(variety.id);
@@ -1381,6 +1471,7 @@ function MergeProductsModal({
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [confirmDeleteOffer, setConfirmDeleteOffer] = useState<Offer | null>(null);
 
   // Candidate target products (exclude the source product itself)
   const availableTargets = allProducts.filter((p) => p.id !== sourceProduct.id);
@@ -1895,11 +1986,13 @@ function CategoryModal({
   );
 }
 
-// ─── Offers Management Modal ──────────────────────────────────────
+// ─── Combo Offers Management Modal ───────────────────────────────
 function OffersModal({
+  products,
   onClose,
   onOffersUpdated,
 }: {
+  products: Product[];
   onClose: () => void;
   onOffersUpdated: () => void;
 }) {
@@ -1910,12 +2003,29 @@ function OffersModal({
   // Form states
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
-  const [badge, setBadge] = useState("SPECIAL OFFER");
+  const [badge, setBadge] = useState("COMBO OFFER");
   const [imageUrl, setImageUrl] = useState("");
   const [linkUrl, setLinkUrl] = useState("/products");
   const [isActive, setIsActive] = useState(true);
+  const [comboItems, setComboItems] = useState<ComboItem[]>([]);
+  const [comboPrice, setComboPrice] = useState("");
+  const [discountLabel, setDiscountLabel] = useState("");
+  const [productSearch, setProductSearch] = useState("");
+  const [showCustomItemForm, setShowCustomItemForm] = useState(false);
+  const [customItemName, setCustomItemName] = useState("");
+  const [customItemWeight, setCustomItemWeight] = useState("");
+  const [customItemPrice, setCustomItemPrice] = useState("");
+  const [customItemImage, setCustomItemImage] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [confirmDeleteOffer, setConfirmDeleteOffer] = useState<Offer | null>(null);
+
+  const originalTotal = comboItems.reduce((sum, item) => sum + (Number(item.price) || 0), 0);
+  const parsedComboPrice = parseFloat(comboPrice);
+  const comboSavings =
+    originalTotal > 0 && !isNaN(parsedComboPrice) && parsedComboPrice > 0 && originalTotal > parsedComboPrice
+      ? originalTotal - parsedComboPrice
+      : 0;
 
   const loadOffers = async () => {
     setLoading(true);
@@ -1929,13 +2039,19 @@ function OffersModal({
   }, []);
 
   const handleStartEdit = (offer: Offer) => {
+    const { cleanDescription, comboMeta } = parseComboOffer(offer);
     setEditingOffer(offer);
     setTitle(offer.title);
-    setDescription(offer.description);
-    setBadge(offer.badge || "SPECIAL OFFER");
+    setDescription(cleanDescription);
+    setBadge(offer.badge || "COMBO OFFER");
     setImageUrl(offer.image_url || "");
     setLinkUrl(offer.link_url || "/products");
     setIsActive(offer.is_active);
+    setComboItems(comboMeta?.items || []);
+    setComboPrice(comboMeta?.combo_price ? String(comboMeta.combo_price) : "");
+    setDiscountLabel(comboMeta?.discount_label || "");
+    setProductSearch("");
+    setShowCustomItemForm(false);
     setError("");
   };
 
@@ -1943,10 +2059,88 @@ function OffersModal({
     setEditingOffer(null);
     setTitle("");
     setDescription("");
-    setBadge("SPECIAL OFFER");
+    setBadge("COMBO OFFER");
     setImageUrl("");
     setLinkUrl("/products");
     setIsActive(true);
+    setComboItems([]);
+    setComboPrice("");
+    setDiscountLabel("");
+    setProductSearch("");
+    setShowCustomItemForm(false);
+    setCustomItemName("");
+    setCustomItemWeight("");
+    setCustomItemPrice("");
+    setCustomItemImage("");
+    setError("");
+  };
+
+  const getComboItemKey = (item: Pick<ComboItem, "product_id" | "variety_id">) =>
+    `${item.product_id}::${item.variety_id || "base"}`;
+
+  const handleToggleComboItem = (prod: Product, variety?: Variety) => {
+    const vId = variety?.id || null;
+    const targetKey = `${prod.id}::${vId || "base"}`;
+    const exists = comboItems.some((item) => getComboItemKey(item) === targetKey);
+    if (exists) {
+      setComboItems((prev) => prev.filter((item) => getComboItemKey(item) !== targetKey));
+    } else {
+      const varietyText = variety
+        ? [variety.name, variety.weight].filter(Boolean).join(" • ") || variety.label
+        : prod.weight || null;
+      const itemPrice = variety ? Number(variety.price) || 0 : Number(prod.price) || 0;
+      const itemImg = variety?.image_url || prod.image_url || null;
+
+      setComboItems((prev) => [
+        ...prev,
+        {
+          product_id: prod.id,
+          variety_id: vId,
+          variety_label: varietyText,
+          name: varietyText ? `${prod.name} (${varietyText})` : prod.name,
+          price: itemPrice,
+          image_url: itemImg,
+          weight: variety?.weight || prod.weight || null,
+        },
+      ]);
+      if (!imageUrl.trim() && itemImg) {
+        setImageUrl(itemImg);
+      }
+    }
+  };
+
+  const handleAddCustomComboItem = () => {
+    const cleanName = customItemName.trim();
+    const parsedPrice = parseFloat(customItemPrice);
+    if (!cleanName || isNaN(parsedPrice) || parsedPrice <= 0) {
+      setError("Enter a valid name and price for the custom combo-only product.");
+      return;
+    }
+    const cleanWeight = customItemWeight.trim();
+    const fullName = cleanWeight ? `${cleanName} (${cleanWeight})` : cleanName;
+    const customImg = customItemImage.trim() || null;
+
+    setComboItems((prev) => [
+      ...prev,
+      {
+        product_id: `custom-${Date.now()}`,
+        variety_id: null,
+        variety_label: cleanWeight || "Combo Exclusive",
+        name: fullName,
+        price: parsedPrice,
+        image_url: customImg,
+        weight: cleanWeight || null,
+        is_custom: true,
+      },
+    ]);
+    if (!imageUrl.trim() && customImg) {
+      setImageUrl(customImg);
+    }
+    setCustomItemName("");
+    setCustomItemWeight("");
+    setCustomItemPrice("");
+    setCustomItemImage("");
+    setShowCustomItemForm(false);
     setError("");
   };
 
@@ -1967,11 +2161,11 @@ function OffersModal({
   const handleSaveOffer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim()) {
-      setError("Offer title is required (e.g. Free Matchbox with Cooking Oil).");
+      setError("Combo title is required (e.g. Oil + Masala Value Combo).");
       return;
     }
-    if (!description.trim()) {
-      setError("Offer description is required.");
+    if (!description.trim() && comboItems.length === 0) {
+      setError("Please add a description or select products for this combo.");
       return;
     }
 
@@ -1979,12 +2173,24 @@ function OffersModal({
     setError("");
 
     try {
+      const finalDescription = encodeComboDescription(
+        description.trim() || comboItems.map((i) => i.name).join(" + "),
+        comboItems.length > 0 || discountLabel.trim() || (!isNaN(parsedComboPrice) && parsedComboPrice > 0)
+          ? {
+              items: comboItems,
+              combo_price: !isNaN(parsedComboPrice) && parsedComboPrice > 0 ? parsedComboPrice : originalTotal,
+              original_price: originalTotal,
+              discount_label: discountLabel.trim() || null,
+            }
+          : null
+      );
+
       const payload: Partial<Offer> = {
         id: editingOffer?.id,
         title: title.trim(),
-        description: description.trim(),
-        badge: badge.trim() || "SPECIAL OFFER",
-        image_url: imageUrl.trim() || null,
+        description: finalDescription,
+        badge: badge.trim() || "COMBO OFFER",
+        image_url: imageUrl.trim() || comboItems[0]?.image_url || null,
         link_url: linkUrl.trim() || "/products",
         is_active: isActive,
       };
@@ -1994,11 +2200,17 @@ function OffersModal({
       handleResetForm();
       onOffersUpdated();
     } catch (err: any) {
-      setError(err.message || "Failed to save offer");
+      setError(err.message || "Failed to save combo offer");
     } finally {
       setSaving(false);
     }
   };
+
+  const matchingComboProducts = productSearch.trim()
+    ? products
+        .filter((p) => p.name.toLowerCase().includes(productSearch.trim().toLowerCase()))
+        .slice(0, 8)
+    : [];
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -2011,10 +2223,10 @@ function OffersModal({
             </div>
             <div>
               <h2 className="text-xl md:text-2xl font-bold text-gray-900">
-                Manage Store Offers & Freebies
+                Manage Combo Offers
               </h2>
               <p className="text-xs md:text-sm text-gray-500">
-                Configure 1+1 offers, free gifts (like matchboxes), and promotional deals shown on website
+                Bundle products into Combo Offers with special combo pricing shown on the website
               </p>
             </div>
           </div>
@@ -2023,107 +2235,119 @@ function OffersModal({
           </button>
         </div>
 
-        {/* Existing Offers List */}
+        {/* Existing Combo Offers List */}
         <div className="mb-8">
           <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-3">
-            Current Website Offers ({offers.length})
+            Current Combo Offers ({offers.length})
           </h3>
 
           {loading ? (
             <div className="p-8 text-center text-gray-400">
               <Loader2 className="w-6 h-6 animate-spin mx-auto mb-2 text-amber-500" />
-              Loading offers...
+              Loading combo offers...
             </div>
           ) : offers.length === 0 ? (
             <div className="p-6 bg-gray-50 rounded-2xl text-center text-gray-500 text-sm">
-              No offers created yet. Use the form below to create your first offer!
+              No combo offers created yet. Use the form below to create your first combo!
             </div>
           ) : (
             <div className="space-y-3">
-              {offers.map((offer) => (
-                <div
-                  key={offer.id}
-                  className={`p-4 rounded-2xl border-2 transition-all flex items-center justify-between gap-4 ${
-                    offer.is_active
-                      ? "bg-white border-amber-200/80 shadow-xs"
-                      : "bg-gray-50 border-gray-200 opacity-60"
-                  }`}
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="relative w-14 h-14 rounded-xl overflow-hidden bg-white border border-gray-200 shrink-0 shadow-2xs flex items-center justify-center">
-                      <SafeImage
-                        src={offer.image_url}
-                        alt={offer.title}
-                        fill
-                        className="object-contain p-1"
-                      />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 mb-1">
-                        <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-amber-500 text-white">
-                          {offer.badge || "OFFER"}
-                        </span>
-                        <h4 className="font-bold text-gray-900 text-sm truncate">{offer.title}</h4>
+              {offers.map((offer) => {
+                const { cleanDescription, comboMeta } = parseComboOffer(offer);
+                return (
+                  <div
+                    key={offer.id}
+                    className={`p-4 rounded-2xl border-2 transition-all flex items-center justify-between gap-4 ${
+                      offer.is_active
+                        ? "bg-white border-amber-200/80 shadow-xs"
+                        : "bg-gray-50 border-gray-200 opacity-60"
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="relative w-14 h-14 rounded-xl overflow-hidden bg-white border border-gray-200 shrink-0 shadow-2xs flex items-center justify-center">
+                        <SafeImage
+                          src={offer.image_url}
+                          alt={offer.title}
+                          fill
+                          className="object-contain p-1"
+                        />
                       </div>
-                      <p className="text-xs text-gray-500 line-clamp-1">{offer.description}</p>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 mb-1 flex-wrap">
+                          <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider bg-amber-500 text-white">
+                            {offer.badge || "COMBO OFFER"}
+                          </span>
+                          <h4 className="font-bold text-gray-900 text-sm truncate">{offer.title}</h4>
+                          {comboMeta?.combo_price && (
+                            <span className="text-xs font-extrabold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded">
+                              ₹{comboMeta.combo_price.toLocaleString("en-IN")}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-gray-500 line-clamp-1">
+                          {comboMeta?.items && comboMeta.items.length > 0
+                            ? `${comboMeta.items.length} products: ${comboMeta.items.map((i) => i.name).join(" + ")}`
+                            : cleanDescription}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {/* Active toggle */}
+                      <button
+                        type="button"
+                        onClick={() => handleToggleActive(offer)}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 border transition-colors ${
+                          offer.is_active
+                            ? "bg-green-50 text-green-700 border-green-200"
+                            : "bg-gray-100 text-gray-500 border-gray-200"
+                        }`}
+                        title={offer.is_active ? "Visible on website" : "Hidden from website"}
+                      >
+                        {offer.is_active ? (
+                          <>
+                            <ToggleRight className="w-4 h-4 text-green-600" />
+                            <span>Active</span>
+                          </>
+                        ) : (
+                          <>
+                            <ToggleLeft className="w-4 h-4 text-gray-400" />
+                            <span>Hidden</span>
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleStartEdit(offer)}
+                        className="p-2 text-gray-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors"
+                        title="Edit combo offer"
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteOffer(offer)}
+                        className="p-2 text-red-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+                        title="Delete combo offer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
                     </div>
                   </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    {/* Active toggle */}
-                    <button
-                      type="button"
-                      onClick={() => handleToggleActive(offer)}
-                      className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 border transition-colors ${
-                        offer.is_active
-                          ? "bg-green-50 text-green-700 border-green-200"
-                          : "bg-gray-100 text-gray-500 border-gray-200"
-                      }`}
-                      title={offer.is_active ? "Visible on website" : "Hidden from website"}
-                    >
-                      {offer.is_active ? (
-                        <>
-                          <ToggleRight className="w-4 h-4 text-green-600" />
-                          <span>Active</span>
-                        </>
-                      ) : (
-                        <>
-                          <ToggleLeft className="w-4 h-4 text-gray-400" />
-                          <span>Hidden</span>
-                        </>
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => handleStartEdit(offer)}
-                      className="p-2 text-gray-400 hover:text-amber-600 hover:bg-amber-50 rounded-lg transition-colors"
-                      title="Edit offer"
-                    >
-                      <Pencil className="w-4 h-4" />
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => handleDelete(offer.id)}
-                      className="p-2 text-red-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
-                      title="Delete offer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
 
-        {/* Add / Edit Form */}
+        {/* Add / Edit Combo Form */}
         <div className="border-t border-gray-100 pt-6">
           <div className="flex items-center justify-between mb-4">
             <h3 className="text-sm font-bold text-gray-900 flex items-center gap-2">
               <Sparkles className="w-4 h-4 text-amber-500" />
-              {editingOffer ? "Edit Offer" : "Add New Offer / Freebie"}
+              {editingOffer ? "Edit Combo Offer" : "Add New Combo Offer"}
             </h3>
             {editingOffer && (
               <button
@@ -2143,29 +2367,249 @@ function OffersModal({
               </div>
             )}
 
+            {/* Combo Product Picker */}
+            <div className="p-3.5 bg-amber-50/50 border border-amber-200/80 rounded-2xl space-y-3">
+              <div className="flex items-center justify-between">
+                <label className="block text-xs font-bold text-amber-900 uppercase tracking-wider">
+                  Select Products for Combo ({comboItems.length} selected)
+                </label>
+                {originalTotal > 0 && (
+                  <span className="text-xs font-bold text-gray-600">
+                    Original Total: ₹{originalTotal.toLocaleString("en-IN")}
+                  </span>
+                )}
+              </div>
+
+              <div className="relative">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                <input
+                  type="text"
+                  value={productSearch}
+                  onChange={(e) => setProductSearch(e.target.value)}
+                  placeholder="Search products to add to this combo..."
+                  className="w-full pl-9 pr-3 py-2 bg-white border border-amber-200 rounded-xl text-xs font-medium outline-none focus:border-amber-500"
+                />
+              </div>
+
+              {matchingComboProducts.length > 0 && (
+                <div className="max-h-56 overflow-y-auto bg-white border border-gray-200 rounded-xl divide-y divide-gray-100">
+                  {matchingComboProducts.map((prod) => {
+                    const hasVarieties = prod.varieties && prod.varieties.length > 0;
+                    if (hasVarieties) {
+                      return (
+                        <div key={prod.id} className="p-2 space-y-1">
+                          <div className="text-[11px] font-extrabold text-gray-500 uppercase px-1">
+                            {prod.name} ({prod.varieties!.length} varieties)
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1">
+                            {prod.varieties!.map((v) => {
+                              const key = `${prod.id}::${v.id}`;
+                              const isSelected = comboItems.some((i) => getComboItemKey(i) === key);
+                              const vTitle = [v.name, v.weight].filter(Boolean).join(" • ") || v.label || "Standard";
+                              return (
+                                <button
+                                  key={v.id}
+                                  type="button"
+                                  onClick={() => handleToggleComboItem(prod, v)}
+                                  className={`px-2.5 py-1.5 rounded-lg text-left text-xs flex items-center justify-between border transition-colors ${
+                                    isSelected
+                                      ? "bg-amber-50 border-amber-300 font-bold text-amber-900"
+                                      : "bg-gray-50 border-gray-200 text-gray-700 hover:bg-amber-50/50"
+                                  }`}
+                                >
+                                  <span className="truncate pr-2">{vTitle}</span>
+                                  <span className="shrink-0 font-bold">
+                                    ₹{Number(v.price).toLocaleString("en-IN")} {isSelected ? "✓" : "+"}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    const isSelected = comboItems.some((i) => getComboItemKey(i) === `${prod.id}::base`);
+                    return (
+                      <button
+                        key={prod.id}
+                        type="button"
+                        onClick={() => handleToggleComboItem(prod)}
+                        className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between hover:bg-amber-50 transition-colors ${
+                          isSelected ? "bg-amber-50/80 font-bold text-amber-900" : "text-gray-700"
+                        }`}
+                      >
+                        <span className="truncate pr-2">
+                          {prod.name} {prod.weight ? `(${prod.weight})` : ""}
+                        </span>
+                        <span className="shrink-0 font-bold">
+                          ₹{Number(prod.price).toLocaleString("en-IN")} {isSelected ? "✓" : "+"}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Add Custom Combo-Only Product (e.g. 5L Ghee exclusive to this combo) */}
+              <div className="pt-1">
+                {!showCustomItemForm ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowCustomItemForm(true)}
+                    className="text-xs font-bold text-[#008080] hover:text-[#006666] flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>+ Add Custom Combo-Only Product (e.g. Ghee 5L only for this combo)</span>
+                  </button>
+                ) : (
+                  <div className="p-3 bg-white border border-teal-200 rounded-xl space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-extrabold text-teal-900 uppercase">
+                        Add Combo-Only Product
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowCustomItemForm(false)}
+                        className="text-xs text-gray-400 hover:text-gray-600 font-bold"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <input
+                        type="text"
+                        value={customItemName}
+                        onChange={(e) => setCustomItemName(e.target.value)}
+                        placeholder="Product Name (e.g. Ghee)"
+                        className="px-2.5 py-1.5 bg-gray-50 border border-gray-200 rounded-lg text-xs font-semibold outline-none focus:border-[#008080]"
+                      />
+                      <input
+                        type="text"
+                        value={customItemWeight}
+                        onChange={(e) => setCustomItemWeight(e.target.value)}
+                        placeholder="Size/Weight (e.g. 5L)"
+                        className="px-2.5 py-1.5 bg-gray-50 border border-gray-200 rounded-lg text-xs font-semibold outline-none focus:border-[#008080]"
+                      />
+                      <input
+                        type="number"
+                        min="0"
+                        value={customItemPrice}
+                        onChange={(e) => setCustomItemPrice(e.target.value)}
+                        placeholder="Price ₹ (e.g. 2500)"
+                        className="px-2.5 py-1.5 bg-gray-50 border border-gray-200 rounded-lg text-xs font-bold outline-none focus:border-[#008080]"
+                      />
+                    </div>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={customItemImage}
+                        onChange={(e) => setCustomItemImage(e.target.value)}
+                        placeholder="Optional photo URL for this item"
+                        className="flex-1 px-2.5 py-1.5 bg-gray-50 border border-gray-200 rounded-lg text-xs outline-none focus:border-[#008080]"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddCustomComboItem}
+                        className="px-3 py-1.5 bg-[#008080] hover:bg-[#006666] text-white rounded-lg text-xs font-bold cursor-pointer"
+                      >
+                        Add to Combo
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {comboItems.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {comboItems.map((item) => {
+                    const key = getComboItemKey(item);
+                    return (
+                      <span
+                        key={key}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white border border-amber-300 rounded-lg text-xs font-bold text-gray-800 shadow-2xs"
+                      >
+                        {item.is_custom && (
+                          <span className="text-[9px] uppercase px-1 py-0.5 bg-teal-100 text-teal-800 rounded font-extrabold">
+                            Combo Only
+                          </span>
+                        )}
+                        <span className="truncate max-w-[180px]">{item.name}</span>
+                        <span className="text-emerald-700">₹{item.price}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setComboItems((prev) => prev.filter((i) => getComboItemKey(i) !== key))
+                          }
+                          className="text-gray-400 hover:text-red-500"
+                          title="Remove from combo"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+
+              {comboItems.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div>
+                    <label className="block text-[10px] font-bold text-amber-900 uppercase tracking-wider mb-1">
+                      Combo Price (₹)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={comboPrice}
+                      onChange={(e) => setComboPrice(e.target.value)}
+                      placeholder={`e.g. ${Math.max(1, originalTotal - 20)}`}
+                      className="w-full px-3 py-2 bg-white border border-amber-300 rounded-xl text-sm font-bold text-gray-900 outline-none focus:border-amber-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-amber-900 uppercase tracking-wider mb-1">
+                      Discount Display Text (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={discountLabel}
+                      onChange={(e) => setDiscountLabel(e.target.value)}
+                      placeholder={
+                        comboSavings > 0
+                          ? `Auto: Save ₹${comboSavings}`
+                          : "e.g. 10% OFF or ₹200 Discount"
+                      }
+                      className="w-full px-3 py-2 bg-white border border-amber-300 rounded-xl text-sm font-bold text-gray-900 outline-none focus:border-amber-500"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="sm:col-span-2">
                 <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">
-                  Offer Title *
+                  Combo Title *
                 </label>
                 <input
                   type="text"
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  placeholder="e.g. Free Matchbox on Cooking Oil"
+                  placeholder="e.g. Oil + Masala Value Combo"
                   className="w-full px-3 py-2 bg-gray-50 border-2 border-gray-200 rounded-xl text-sm font-bold outline-none focus:border-amber-500 focus:bg-white"
                 />
               </div>
 
               <div>
                 <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">
-                  Badge Tag (e.g. FREE GIFT, 1+1 FREE)
+                  Badge Tag
                 </label>
                 <input
                   type="text"
                   value={badge}
                   onChange={(e) => setBadge(e.target.value)}
-                  placeholder="FREE GIFT"
+                  placeholder="COMBO OFFER"
                   className="w-full px-3 py-2 bg-gray-50 border-2 border-gray-200 rounded-xl text-sm font-bold outline-none focus:border-amber-500 focus:bg-white"
                 />
               </div>
@@ -2173,12 +2617,12 @@ function OffersModal({
 
             <div>
               <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">
-                Description *
+                Combo Description
               </label>
               <textarea
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
-                placeholder="e.g. Buy any 1L Cooking Oil or 500g Masala packet and get 1 free Homelite matchbox!"
+                placeholder="e.g. Buy Sunflower Oil 1L + Chilli Powder 500g together and save ₹30!"
                 rows={2}
                 className="w-full px-3 py-2 bg-gray-50 border-2 border-gray-200 rounded-xl text-sm outline-none focus:border-amber-500 focus:bg-white resize-none"
               />
@@ -2187,13 +2631,13 @@ function OffersModal({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-wider mb-1">
-                  Offer Image URL
+                  Combo Image URL
                 </label>
                 <div className="flex items-center gap-2">
                   <div className="relative w-10 h-10 rounded-lg overflow-hidden bg-white border border-gray-200 shrink-0 shadow-2xs flex items-center justify-center">
                     <SafeImage
                       src={imageUrl}
-                      alt="Offer"
+                      alt="Combo Offer"
                       fill
                       className="object-contain p-0.5"
                     />
@@ -2202,7 +2646,7 @@ function OffersModal({
                     type="text"
                     value={imageUrl}
                     onChange={(e) => setImageUrl(e.target.value)}
-                    placeholder="https://... photo of matchbox or deal"
+                    placeholder="https://... photo for this combo"
                     className="flex-1 px-3 py-2 bg-gray-50 border-2 border-gray-200 rounded-xl text-xs outline-none focus:border-amber-500 focus:bg-white"
                   />
                 </div>
@@ -2216,7 +2660,7 @@ function OffersModal({
                   type="text"
                   value={linkUrl}
                   onChange={(e) => setLinkUrl(e.target.value)}
-                  placeholder="/categories/cooking-essentials or /products"
+                  placeholder="/products"
                   className="w-full px-3 py-2 bg-gray-50 border-2 border-gray-200 rounded-xl text-xs outline-none focus:border-amber-500 focus:bg-white"
                 />
               </div>
@@ -2230,7 +2674,7 @@ function OffersModal({
                   onChange={(e) => setIsActive(e.target.checked)}
                   className="w-4 h-4 text-amber-500 rounded accent-amber-500"
                 />
-                Show this offer actively on customer homepage
+                Show this combo actively on customer homepage
               </label>
 
               <button
@@ -2243,11 +2687,58 @@ function OffersModal({
                 ) : (
                   <Check className="w-4 h-4" />
                 )}
-                {saving ? "Saving..." : editingOffer ? "Update Offer" : "Add Offer"}
+                {saving ? "Saving..." : editingOffer ? "Update Combo" : "Add Combo"}
               </button>
             </div>
           </form>
         </div>
+
+        {confirmDeleteOffer && (
+          <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+            <div
+              className="fixed inset-0 bg-black/60 backdrop-blur-sm"
+              onClick={() => setConfirmDeleteOffer(null)}
+            />
+            <div className="relative bg-white rounded-3xl shadow-2xl max-w-sm w-full p-6 animate-in zoom-in-95 duration-200 border border-gray-100">
+              <div className="flex items-center gap-3 mb-4">
+                <div className="p-2.5 bg-red-100 rounded-2xl">
+                  <AlertTriangle className="w-5 h-5 text-red-600" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-gray-900">Delete Combo Offer?</h3>
+                  <p className="text-xs text-gray-500">Please confirm before deleting.</p>
+                </div>
+              </div>
+
+              <p className="text-sm text-gray-700 mb-5">
+                Are you sure you want to delete{" "}
+                <strong className="text-gray-900">{confirmDeleteOffer.title}</strong>?
+              </p>
+
+              <div className="flex gap-3">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteOffer(null)}
+                  className="flex-1 py-2.5 bg-gray-100 text-gray-700 rounded-xl text-sm font-bold hover:bg-gray-200 transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const targetId = confirmDeleteOffer.id;
+                    setConfirmDeleteOffer(null);
+                    await handleDelete(targetId);
+                  }}
+                  className="flex-1 py-2.5 bg-red-600 text-white rounded-xl text-sm font-bold hover:bg-red-700 transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  Yes, Delete
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -2647,7 +3138,7 @@ export default function AdminProductsPage() {
               className="px-5 py-3 bg-gradient-to-r from-amber-500 to-orange-500 text-white rounded-xl font-bold hover:from-amber-600 hover:to-orange-600 transition-all shadow-sm text-sm flex items-center gap-2"
             >
               <Gift className="w-4 h-4" />
-              <span>Offers & 1+1</span>
+              <span>Combo Offer</span>
             </button>
             <button
               onClick={() => setEditingProduct(null)} // null = add new
@@ -3088,9 +3579,10 @@ export default function AdminProductsPage() {
 
       {showOffersModal && (
         <OffersModal
+          products={products}
           onClose={() => setShowOffersModal(false)}
           onOffersUpdated={() => {
-            showToast("Offers updated successfully!");
+            showToast("Combo offers updated successfully!");
           }}
         />
       )}

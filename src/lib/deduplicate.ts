@@ -45,17 +45,10 @@ export function parseProductOffers<T extends Product | null | undefined>(product
 
   const updatedVarieties = product.varieties?.map((v) => ({
     ...v,
-    offer:
-      v.offer ||
-      varietyOffers[v.id] ||
-      (v.label ? varietyOffers[v.label.trim()] : null) ||
-      (v.name ? varietyOffers[v.name.trim()] : null) ||
-      null,
+    offer: v.offer || varietyOffers[v.id] || null,
     secondary_image_url:
       v.secondary_image_url ||
       varietySecondaryImages[v.id] ||
-      (v.label ? varietySecondaryImages[v.label.trim()] : null) ||
-      (v.name ? varietySecondaryImages[v.name.trim()] : null) ||
       secondaryImageUrl ||
       null,
   }));

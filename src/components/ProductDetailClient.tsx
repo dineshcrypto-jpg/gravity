@@ -11,7 +11,6 @@ import {
 import { Product, Review } from "@/types/database";
 import { useCart } from "@/context/CartContext";
 import { useFavorites } from "@/context/FavoritesContext";
-import { getWhatsAppLink, saveOrderToSupabase } from "@/lib/checkout";
 import { useAuth } from "@/context/AuthContext";
 import { supabase } from "@/lib/supabase";
 import LoginModal from "@/components/LoginModal";
@@ -145,36 +144,6 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
 
   const handleAddToCart = () => {
     addToCart(product, selectedVariety, quantity);
-  };
-
-  const handleBuyNow = async () => {
-    if (!user) {
-      setIsLoginModalOpen(true);
-      return;
-    }
-
-    const items = [{
-      product,
-      variety: selectedVariety,
-      quantity
-    }];
-    const total = selectedVariety.price * quantity;
-    const whatsappNumber = process.env.NEXT_PUBLIC_WHATSAPP_NUMBER || "919710149758";
-    const customerInfo = {
-      name: user.user_metadata?.full_name || "Customer",
-      phone: user.phone || "",
-      address: "Direct Buy (Address provided on WhatsApp)",
-      landmark: ""
-    };
-
-    try {
-      await saveOrderToSupabase(user.id, items, total, customerInfo);
-      const waLink = getWhatsAppLink(whatsappNumber, items, total, customerInfo);
-      window.location.href = waLink;
-    } catch {
-      const waLink = getWhatsAppLink(whatsappNumber, items, total, customerInfo);
-      window.location.href = waLink;
-    }
   };
 
   // Share Button handler (Web Share API with Clipboard fallback)
@@ -637,18 +606,6 @@ export default function ProductDetailClient({ product }: ProductDetailClientProp
                 <Heart className={`w-6 h-6 ${isFav ? "fill-current" : ""}`} />
               </button>
             </div>
-
-            <button 
-               disabled={!isCurrentInStock}
-               onClick={handleBuyNow}
-               className={`w-full h-14 rounded-full flex items-center justify-center font-bold text-lg transition-all duration-300 ${
-                 isCurrentInStock 
-                   ? "bg-gray-900 text-white hover:bg-black shadow-lg transform hover:-translate-y-0.5 cursor-pointer" 
-                   : "hidden"
-               }`}
-            >
-              Buy Now
-            </button>
 
             {/* Direct Contact Before Ordering (Dad Phone & Gmail) */}
             <div className="mt-5 p-4 bg-teal-50/70 border border-teal-200/80 rounded-2xl relative">
